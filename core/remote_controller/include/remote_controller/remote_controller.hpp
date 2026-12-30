@@ -1,4 +1,8 @@
 #include "rclcpp/rclcpp.hpp"
+#include "remote_controller/yaw_follow.hpp"
+#include <std_msgs/msg/float64_multi_array.hpp>
+#include <nav_msgs/msg/odometry.hpp>
+#include <rm_diagnostics/msg/diagnostic_array.hpp>
 
 #include "rm_message/msg/remote_control.hpp"
 #include "rm_message/srv/get_chassis_control_source_list.hpp"
@@ -8,6 +12,9 @@
 #include "geometry_msgs/msg/twist_stamped.hpp"
 
 #include "std_msgs/msg/bool.hpp"
+#include "std_msgs/msg/float64.hpp"
+#include "std_msgs/msg/u_int8.hpp"
+#include "std_msgs/msg/u_int32.hpp"
 #include <remote_controller/remote_controller_parameters.hpp>
 
 #include <memory>
@@ -166,6 +173,29 @@ private:
     rclcpp::Publisher<geometry_msgs::msg::TwistStamped>::SharedPtr cmd_vel_pub_;
 
     rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr chasis_enable_pub_;
+    enum class ControlMode : uint8_t { CHASSIS = 0, SEMI = 1, DOCK = 2 };
+    rclcpp::Publisher<std_msgs::msg::UInt8>::SharedPtr dock_mode_pub_;
+    rclcpp::Publisher<std_msgs::msg::UInt32>::SharedPtr advance_pub_;
+    uint32_t advance_seq_{0};
+    ControlMode mode_{ControlMode::CHASSIS};
+    bool middle_inhibit_{false};
+    bool consume_keyr_{false}, consume_keyb_{false};
+    bool following_{false}, follow_requested_{false}, middle_ready_{false};
+    bool consume_stop_{false};
+    rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr preset_pub_;
+    rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr follow_plot_;
+    YawFollow follow_;
+    rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr follow_odom_;
+    rclcpp::Subscription<rm_diagnostics::msg::DiagnosticArray>::SharedPtr follow_state_;
+    rclcpp::TimerBase::SharedPtr follow_guard_;
+    void initializeFollow();
+    bool wait_chassis_neutral_{false};
+    rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr dock_enable_pub_;
+    rclcpp::Publisher<std_msgs::msg::UInt8>::SharedPtr gimbal_request_pub_;
+    bool chassisHold(uint8_t cut) const;
+    rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr gimbal_enable_pub_;
+    rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr gimbal_input_pub_, hold_input_pub_;
+    rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr dock_input_pub_;
     rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr arm_enable_pub_;
 
     // Button state publishers - one for each button

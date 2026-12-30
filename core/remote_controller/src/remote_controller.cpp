@@ -137,8 +137,22 @@ RemoteController::RemoteController(const rclcpp::NodeOptions & options)
         remote_control_qos,
         std::bind(&RemoteController::cmdVelCallback, this, std::placeholders::_1));
     chasis_enable_pub_ = this->create_publisher<std_msgs::msg::Bool>(params_->chasis_enable_topic, 10);
+    if (params_->dock_enabled) {
+        dock_mode_pub_ = create_publisher<std_msgs::msg::UInt8>("/dock_controller/mode", 1);
+        advance_pub_ = create_publisher<std_msgs::msg::UInt32>("/dock_controller/advance", 1);
+        dock_enable_pub_ = create_publisher<std_msgs::msg::Bool>("/enable_dock", 1);
+        gimbal_request_pub_ = create_publisher<std_msgs::msg::UInt8>("/gimbal_controller/request", 1);
+        gimbal_enable_pub_ = create_publisher<std_msgs::msg::Bool>("/enable_gimbal", 1);
+        hold_input_pub_ = create_publisher<geometry_msgs::msg::Twist>("/gimbal_controller/hold_input", 1);
+        gimbal_input_pub_ = create_publisher<geometry_msgs::msg::Twist>("/gimbal_controller/input", 1);
+        dock_input_pub_ = create_publisher<std_msgs::msg::Float64>("/dock_controller/input", 1);
+    }
     arm_enable_pub_ = this->create_publisher<std_msgs::msg::Bool>(params_->arm_enable_topic, 10);
 
+    if (params_->yaw_follow.enabled &&
+        params_->chassis_imu_hold && params_->dock_enabled) {
+        initializeFollow();
+    }
     createControlSourceServices();
 
     // Initialize button state publishers for all buttons
@@ -493,13 +507,205 @@ void RemoteController::handleSetCurrentChassisControlSource(
     response->message = error_message;
 }
 
+void RemoteController::initializeFollow()
+{
+    preset_pub_ = create_publisher<std_msgs::msg::Bool>("/gimbal_controller/toggle_pid", 1);
+    follow_plot_ = create_publisher<std_msgs::msg::Float64MultiArray>("~/follow_plot", 1);
+    using State = rm_diagnostics::msg::DiagnosticArray;
+    using Odom = nav_msgs::msg::Odometry;
+    auto qos = rclcpp::SensorDataQoS().keep_last(1);
+    follow_state_ = create_subscription<State>("/gimbal_controller/diagnostics", qos,
+        [this](State::ConstSharedPtr msg) {
+            follow_.yaw_time = -1;
+            if (msg->status.size() < 2 || msg->status[0].name != "gimbal_controller" ||
+                msg->status[1].name != "gimbal_controller/yaw_joint") return;
+            auto value = [&](size_t i, const char * key) -> double {
+                for (const auto & kv : msg->status[i].values)
+                    if (kv.key == key) return kv.float_value;
+                return NAN;
+            };
+            if (value(0, "follow_ready") != 1 || value(0, "imu_active") != 1 || value(0, "imu_healthy") != 1 ||
+                value(0, "motor_enabled") != 1 || value(0, "unlocked") != 1 ||
+                value(0, "input_timeout") != 0 || value(0, "gimbal_state") != 5) return;
+            follow_.relative_rate = value(1, "state_velocity");
+            follow_.yaw = value(1, "state_position");
+            follow_.yaw_time = rclcpp::Time(msg->header.stamp).seconds();
+        });
+    follow_odom_ = create_subscription<Odom>("/mcknum_controller/odometry", qos,
+        [this](Odom::ConstSharedPtr msg) {
+            follow_.rate = msg->twist.twist.angular.z;
+            follow_.rate_time = msg->child_frame_id == "base_link" ?
+                rclcpp::Time(msg->header.stamp).seconds() : -1;
+        });
+    follow_guard_ = create_wall_timer(std::chrono::milliseconds(20), [this]() {
+        if (param_listener_->is_old(*params_))
+            *params_ = param_listener_->get_params();
+        const auto & cfg = params_->yaw_follow;
+        const bool fresh = follow_.fresh(now().seconds(), params_->yaw_follow.timeout);
+        std_msgs::msg::Float64MultiArray plot;
+        const double error = (follow_.yaw - cfg.center) * cfg.direction;
+        plot.data = {double(follow_requested_), double(following_ && fresh),
+            fresh ? error : NAN, following_ && fresh ? follow_.target : 0.,
+            fresh ? follow_.rate : NAN, following_ && fresh ? follow_.previous : 0.,
+            following_ && fresh ? follow_.derivative : 0.,
+            following_ && fresh ? cfg.direction * follow_.filtered_rate : NAN};
+        follow_plot_->publish(plot);
+        if (!following_) return;
+        const double t = now().seconds();
+        const double age = t - follow_.previous_time;
+        if (age >= 0 && age <= cfg.timeout &&
+            follow_.fresh(t, cfg.timeout)) return;
+        following_ = follow_requested_ = middle_ready_ = false;
+        last_x_ = last_y_ = last_z_ = 0.;
+        follow_.reset();
+        chasis_enable_pub_->publish(std_msgs::msg::Bool{});
+        geometry_msgs::msg::TwistStamped zero;
+        zero.header.stamp = now();
+        zero.header.frame_id = "base_link";
+        cmd_vel_pub_->publish(zero);
+    });
+}
+
 void RemoteController::cmdVelCallback(const rm_message::msg::RemoteControl::SharedPtr msg)
 {
     markControlSourceActivity();
 
     updateButtonStates(msg);
+    // 中档独占按键，进档时已按住的键必须释放。 Require a fresh edge in hold.
+    const bool middle = preset_pub_ && msg->cut == 1;
+    if (!msg->stop) consume_stop_ = false;
+    if (middle && msg->stop) consume_stop_ = true;
+    if (!middle) follow_requested_ = false;
+    if (middle && middle_ready_) {
+        if (button_release_off_[REMOTE_CONTROL_BUTTON::KEYL]) {
+            follow_requested_ = !follow_requested_ && !wait_chassis_neutral_ &&
+                params_->dock_motor_ready && params_->gimbal_motor_ready &&
+                follow_.fresh(now().seconds(), params_->yaw_follow.timeout);
+            follow_.previous = 0;
+            follow_.previous_time = -1;
+        }
+        if (button_release_off_[REMOTE_CONTROL_BUTTON::STOP]) {
+            std_msgs::msg::Bool toggle;
+            toggle.data = true;
+            preset_pub_->publish(toggle);
+        }
+    }
+    middle_ready_ = middle;
     publishButtonStates();
     publishWheelState(msg->wheel);
+    following_ = false;
+    middle_inhibit_ = ((params_->dock_enabled && params_->chassis_imu_hold) ||
+        params_->inhibit_middle_chassis || params_->yaw_follow.enabled) &&
+        msg->cut == 1;
+    if (!middle_inhibit_) follow_.reset();
+
+    if (dock_enable_pub_) {
+        const auto previous = mode_;
+        const bool was_docking = mode_ != ControlMode::CHASSIS;
+        // 中档独占云台，不继承 Dock。 Middle hold takes priority over KEYR.
+        if ((msg->cut == 1 && params_->chassis_imu_hold) ||
+            (msg->cut != 1 && msg->cut != 2)) {
+            mode_ = ControlMode::CHASSIS;
+        } else if (button_release_off_[REMOTE_CONTROL_BUTTON::KEYR]) {
+            switch (mode_) {
+                case ControlMode::CHASSIS: mode_ = ControlMode::SEMI; break;
+                case ControlMode::SEMI: mode_ = ControlMode::DOCK; break;
+                case ControlMode::DOCK: mode_ = ControlMode::CHASSIS; break;
+            }
+        }
+        const bool docking = mode_ != ControlMode::CHASSIS;
+        if (was_docking && !docking) wait_chassis_neutral_ = true;
+        std_msgs::msg::Bool request;
+        request.data = msg->cut == 2 && params_->dock_motor_ready;
+        std_msgs::msg::UInt8 mode;
+        mode.data = static_cast<uint8_t>(mode_);
+        dock_mode_pub_->publish(mode);
+        if (mode_ == ControlMode::SEMI && previous == mode_ && request.data &&
+            button_release_off_[REMOTE_CONTROL_BUTTON::KEYB]) {
+            std_msgs::msg::UInt32 advance;
+            advance.data = ++advance_seq_;
+            advance_pub_->publish(advance);
+        }
+        if (previous != mode_) {
+            RCLCPP_INFO(get_logger(), "Mode %s, cut=%u, dock controller ready=%d",
+                mode_ == ControlMode::SEMI ? "SEMI" : (docking ? "DOCK" : "CHASSIS"), static_cast<unsigned>(msg->cut),
+                static_cast<int>(params_->dock_motor_ready));
+            if (docking && !request.data) {
+                RCLCPP_WARN(get_logger(), "Chassis inhibited. Dock motors require cut=2 and an active controller.");
+            }
+        }
+        std_msgs::msg::Bool gimbal;
+        const bool hold = chassisHold(msg->cut);
+        if (!hold || wait_chassis_neutral_) follow_.reset();
+        gimbal.data = hold || (request.data && params_->gimbal_motor_ready);
+        // Encode cut and mode together so the controller never infers hold from a disabled gate.
+        std_msgs::msg::UInt8 command;
+        command.data = hold ? 1 : (gimbal.data ? 2 : 0);
+        gimbal_request_pub_->publish(command);
+        gimbal_enable_pub_->publish(gimbal);
+        if (hold || (mode_ == ControlMode::DOCK && gimbal.data)) {
+            geometry_msgs::msg::Twist stick;
+            stick.angular.z = std::clamp((1024.0 - msg->chanal0) / 660.0, -1.0, 1.0);
+            stick.angular.y = std::clamp((msg->chanal1 - 1024.0) / 660.0, -1.0, 1.0);
+            (hold ? hold_input_pub_ : gimbal_input_pub_)->publish(stick);
+        }
+        if (!docking) {
+            dock_enable_pub_->publish(request);
+            // Cancel the last stick command immediately, then let input timeouts rearm.
+            if (was_docking) {
+                dock_input_pub_->publish(std_msgs::msg::Float64{});
+                gimbal_input_pub_->publish(geometry_msgs::msg::Twist{});
+            }
+        }
+        if (docking || wait_chassis_neutral_) {
+            last_x_ = last_y_ = last_z_ = 0.0;
+            last_time_ = now();
+            geometry_msgs::msg::TwistStamped zero;
+            zero.header.stamp = last_time_;
+            zero.header.frame_id = "base_link";
+            cmd_vel_pub_->publish(zero);
+            sendEnableChasis(msg);
+            sendEnableArm(msg);
+            if (docking) {
+                dock_enable_pub_->publish(request);
+                if (mode_ == ControlMode::SEMI) return;
+                std_msgs::msg::Float64 input;
+                input.data = std::clamp((msg->chanal2 - 1024.0) / 660.0, -1.0, 1.0);
+                dock_input_pub_->publish(input);
+            } else {
+                auto centered = [](int value) { return std::abs(value - 1024) <= 33; };
+                wait_chassis_neutral_ = !(centered(msg->chanal0) && centered(msg->chanal2)
+                    && centered(msg->chanal3));
+            }
+            return;
+        }
+    }
+
+    // A single velocity publisher owns middle mode, even when feedback is lost.
+    if (middle_inhibit_) {
+        const auto time = now();
+        geometry_msgs::msg::TwistStamped command;
+        command.header.stamp = time;
+        command.header.frame_id = "base_link";
+        if (follow_requested_ && follow_state_ && chassisHold(msg->cut)) {
+            following_ = follow_.update(params_->yaw_follow, time.seconds(),
+                                        params_->max_z, command.twist.angular.z);
+            if (!following_) follow_requested_ = false;
+        }
+        // 跟随仅接管旋转。 Keep manual XY slew limits and one velocity publisher.
+        if (following_ && getCurrentControlSourceIndex() == 0) {
+            sendVel(msg);
+        } else if (following_ && getCurrentControlSourceIndex() == 1) {
+            keyboardSendVel(msg);
+        } else {
+            last_x_ = last_y_ = last_z_ = 0.0;
+            last_time_ = time;
+            cmd_vel_pub_->publish(command);
+        }
+        sendEnableChasis(msg);
+        sendEnableArm(msg);
+        return;
+    }
 
     for (const auto & button : control_source_switch_buttons_) {
         if (button_release_off_[button]) {
@@ -526,7 +732,7 @@ void RemoteController::sendVel(const rm_message::msg::RemoteControl::SharedPtr m
 
     float desired_x = static_cast<double>(msg->chanal2 - 1024) / 660 * params_->max_x;
     float desired_y = -static_cast<double>(msg->chanal3 - 1024) / 660 * params_->max_y;
-    float desired_z = -static_cast<double>(msg->chanal0 - 1024) / 660 * params_->max_z;
+    float desired_z = (msg->chanal0 - 1024.0) / 660 * params_->max_z;
 
     rclcpp::Time current_time = this->now();
     double time_diff = (current_time - last_time_).seconds();
@@ -544,7 +750,7 @@ void RemoteController::sendVel(const rm_message::msg::RemoteControl::SharedPtr m
 
     twist_msg.twist.linear.x = desired_x;
     twist_msg.twist.linear.y = desired_y;
-    twist_msg.twist.angular.z = desired_z;
+    twist_msg.twist.angular.z = following_ ? follow_.previous : desired_z;
 
     last_x_ = twist_msg.twist.linear.x;
     last_y_ = twist_msg.twist.linear.y;
@@ -559,17 +765,25 @@ void RemoteController::sendVel(const rm_message::msg::RemoteControl::SharedPtr m
 void RemoteController::sendEnableChasis(const rm_message::msg::RemoteControl::SharedPtr msg)
 {
     auto enable_msg = std_msgs::msg::Bool();
-    enable_msg.data = (std::to_string(msg->cut) == "1" || std::to_string(msg->cut) == "2");
+    enable_msg.data = mode_ == ControlMode::CHASSIS &&
+        (following_ || (!middle_inhibit_ && (msg->cut == 1 || msg->cut == 2)));
     chasis_enable_pub_->publish(enable_msg);
     RCLCPP_DEBUG(
         this->get_logger(), "Published chasis_enable: %s",
         enable_msg.data ? "true" : "false");
 }
 
+bool RemoteController::chassisHold(uint8_t cut) const
+{
+    return params_->dock_enabled && params_->chassis_imu_hold &&
+           params_->dock_motor_ready && params_->gimbal_motor_ready &&
+           mode_ == ControlMode::CHASSIS && cut == 1;
+}
+
 void RemoteController::sendEnableArm(const rm_message::msg::RemoteControl::SharedPtr msg)
 {
     auto enable_msg = std_msgs::msg::Bool();
-    enable_msg.data = (std::to_string(msg->cut) == "2");
+    enable_msg.data = msg->cut == 2 || chassisHold(msg->cut);
     arm_enable_pub_->publish(enable_msg);
     RCLCPP_DEBUG(this->get_logger(), "Published arm_enable: %s", enable_msg.data ? "true" : "false");
 }
@@ -599,8 +813,12 @@ void RemoteController::updateButtonStates(const rm_message::msg::RemoteControl::
 
     button_current_[REMOTE_CONTROL_BUTTON::STOP] = msg->stop;
     button_current_[REMOTE_CONTROL_BUTTON::KEYL] = msg->keyl;
-    button_current_[REMOTE_CONTROL_BUTTON::KEYR] = msg->keyr;
-    button_current_[REMOTE_CONTROL_BUTTON::KEYB] = msg->keyb;
+    // Shooter reads raw frames. Suppress both keys through release after leaving cut 1.
+    const bool reserved = params_->reserve_shooter_keys && msg->cut == 1;
+    consume_keyr_ = msg->keyr && (reserved || consume_keyr_);
+    consume_keyb_ = msg->keyb && (reserved || consume_keyb_);
+    button_current_[REMOTE_CONTROL_BUTTON::KEYR] = msg->keyr && !consume_keyr_;
+    button_current_[REMOTE_CONTROL_BUTTON::KEYB] = msg->keyb && !consume_keyb_;
     button_current_[REMOTE_CONTROL_BUTTON::PRESSL] = msg->pressl;
     button_current_[REMOTE_CONTROL_BUTTON::PRESSR] = msg->pressr;
     button_current_[REMOTE_CONTROL_BUTTON::PRESSMID] = msg->pressmid;
@@ -648,6 +866,10 @@ void RemoteController::updateButtonStates(const rm_message::msg::RemoteControl::
     for (auto & pair : button_release_off_) {
         REMOTE_CONTROL_BUTTON button = pair.first;
         if (pair.second) {
+            if (button == REMOTE_CONTROL_BUTTON::KEYB && dock_enable_pub_ &&
+                (mode_ == ControlMode::SEMI || button_release_off_[REMOTE_CONTROL_BUTTON::KEYR])) {
+                continue;
+            }
             button_toggled_[button] = !button_toggled_[button];
         }
     }
@@ -655,6 +877,9 @@ void RemoteController::updateButtonStates(const rm_message::msg::RemoteControl::
     for (const auto & action : button_actions_) {
         std::vector<REMOTE_CONTROL_ACTION_TYPE> trigger_types;
         auto button = action->get_button();
+        if (preset_pub_ && ((msg->cut == 1 && (button == REMOTE_CONTROL_BUTTON::STOP ||
+            button == REMOTE_CONTROL_BUTTON::KEYL)) || (consume_stop_ && button == REMOTE_CONTROL_BUTTON::STOP)))
+            continue;
         if (button_release_off_[button]) {
             trigger_types.push_back(REMOTE_CONTROL_ACTION_TYPE::ON_REALSED_OFF);
         }
@@ -679,7 +904,7 @@ void RemoteController::publishButtonStates()
 {
     for (const auto & [button, pressed] : button_current_) {
         auto msg = std_msgs::msg::Bool();
-        msg.data = pressed;
+        msg.data = pressed && !(consume_stop_ && button == REMOTE_CONTROL_BUTTON::STOP);
         button_state_publishers_[button]->publish(msg);
     }
 }
@@ -722,13 +947,18 @@ void RemoteController::keyboardSendVel(const rm_message::msg::RemoteControl::Sha
 
     twist_msg.twist.linear.x = desired_x;
     twist_msg.twist.linear.y = desired_y;
-    twist_msg.twist.angular.z = desired_z;
+    twist_msg.twist.angular.z = following_ ? follow_.previous : desired_z;
 
     last_x_ = twist_msg.twist.linear.x;
     last_y_ = twist_msg.twist.linear.y;
     last_z_ = twist_msg.twist.angular.z;
 
     if (button_toggled_[REMOTE_CONTROL_BUTTON::KEYB]) {
+        if (following_) {
+            twist_msg.twist.linear.x = twist_msg.twist.linear.y = 0.;
+            last_x_ = last_y_ = 0.;
+            cmd_vel_pub_->publish(twist_msg);
+        }
         return;
     }
 
@@ -778,6 +1008,13 @@ void RemoteController::watchdogCallback()
         disable_msg.data = false;
         chasis_enable_pub_->publish(disable_msg);
         arm_enable_pub_->publish(disable_msg);
+        if (dock_enable_pub_) {
+            dock_enable_pub_->publish(disable_msg);
+            gimbal_request_pub_->publish(std_msgs::msg::UInt8{});
+            gimbal_enable_pub_->publish(disable_msg);
+            if (mode_ != ControlMode::CHASSIS) wait_chassis_neutral_ = true;
+            mode_ = ControlMode::CHASSIS;
+        }
 
         auto zero_twist = geometry_msgs::msg::TwistStamped();
         zero_twist.header.stamp = current_time;
@@ -791,6 +1028,8 @@ void RemoteController::watchdogCallback()
         last_y_ = 0.0;
         last_z_ = 0.0;
 
+        following_ = follow_requested_ = middle_ready_ = false;
+        follow_.reset();
         watchdog_triggered_ = true;
     }
 }
@@ -803,7 +1042,8 @@ void RemoteController::initializeBridgeTopics()
             10,
             [this, i](const geometry_msgs::msg::TwistStamped::SharedPtr msg) {
                 const size_t expected_index = 2 + i;
-                if (current_control_source_index_ != expected_index) {
+                if (middle_inhibit_ || mode_ != ControlMode::CHASSIS || wait_chassis_neutral_ ||
+                    current_control_source_index_ != expected_index) {
                     return;
                 }
 

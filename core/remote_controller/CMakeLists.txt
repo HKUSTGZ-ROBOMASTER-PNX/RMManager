@@ -14,6 +14,8 @@ find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(rm_message REQUIRED)
 find_package(std_msgs REQUIRED)
+find_package(nav_msgs REQUIRED)
+find_package(rm_diagnostics REQUIRED)
 find_package(Boost REQUIRED COMPONENTS thread)
 find_package(geometry_msgs REQUIRED)
 find_package(generate_parameter_library REQUIRED)
@@ -30,6 +32,8 @@ ament_target_dependencies(remote_controller
   rm_message
   std_msgs
   geometry_msgs
+  nav_msgs
+  rm_diagnostics
 )
 
 target_link_libraries(remote_controller
@@ -64,6 +68,8 @@ if(BUILD_TESTING)
       rm_message
       std_msgs
       geometry_msgs
+      nav_msgs
+      rm_diagnostics
     )
   endif()
 

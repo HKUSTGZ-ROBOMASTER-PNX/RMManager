@@ -1,4 +1,89 @@
 remote_controller:
+  reserve_shooter_keys: {type: bool, default_value: false, read_only: true}
+  yaw_follow:
+    enabled: {type: bool, default_value: false, read_only: true}
+    center:
+      type: double
+      default_value: 0.0
+      read_only: true
+      validation:
+        bounds<>: [-12.5, 12.5]
+    direction:
+      type: double
+      default_value: 1.0
+      read_only: true
+      validation:
+        bounds<>: [-1.0, 1.0]
+    deadband:
+      type: double
+      default_value: 0.03
+      read_only: false
+      validation:
+        bounds<>: [0.0, 0.5]
+    position_kp:
+      type: double
+      default_value: 1.0
+      read_only: false
+      validation:
+        bounds<>: [0.0, 10.0]
+    speed_kp:
+      type: double
+      default_value: 0.2
+      read_only: false
+      validation:
+        bounds<>: [0.0, 2.0]
+    independent_rate_limit:
+      type: bool
+      default_value: false
+      read_only: true
+      description: "Use the follow rate limit independently of the manual yaw scale."
+    max_rate:
+      type: double
+      default_value: 0.5
+      read_only: false
+      validation:
+        bounds<>: [0.01, 4.0]
+    max_accel:
+      type: double
+      default_value: 1.0
+      read_only: false
+      validation:
+        bounds<>: [0.01, 10.0]
+    position_kd:
+      type: double
+      default_value: 0.3
+      read_only: false
+      validation:
+        bounds<>: [0.0, 2.0]
+    timeout:
+      type: double
+      default_value: 0.15
+      read_only: false
+      validation:
+        bounds<>: [0.06, 0.2]
+  inhibit_middle_chassis:
+    type: bool
+    default_value: false
+    read_only: true
+    description: "Inhibit chassis drive and velocity commands at cut=1."
+  chassis_imu_hold:
+    type: bool
+    default_value: false
+    read_only: true
+  gimbal_motor_ready:
+    type: bool
+    default_value: false
+    read_only: true
+  dock_motor_ready:
+    type: bool
+    default_value: false
+    read_only: true
+    description: "Dock controller activated successfully by spawner"
+  dock_enabled:
+    type: bool
+    default_value: false
+    read_only: true
+    description: "Use KEYR to switch between chassis and docking"
   cmd_vel_topic:
     type: string
     default_value: "/mcknum_controller/reference"

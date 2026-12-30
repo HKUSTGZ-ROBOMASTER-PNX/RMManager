@@ -143,6 +143,11 @@ ros2 service call /remote_controller/set_current_chassis_control_source \
 | `2` | `true` | `true` |
 | 其他值 | `false` | `false` |
 
+RM27 启用 `dock_enabled` 和 `chassis_imu_hold` 时，中档直接切回 CHASSIS，忽略 KEYR。两个控制器就绪时请求云台稳姿。Dock 失能，跟随关闭时底盘失能并清零速度。切回 cut=2 后可用 KEYR 重新选择 SEMI 或 DOCK。
+
+中档下两轴分别检查软限位。进入中档或输入超时后须回中。到达限位时停止向外累加目标，可直接反推。Yaw 越界不超过 0.04 rad 时保留正常双环，只禁止向外运动，向内操作无需再次回中。Pitch 保留原有限速点动回收。超过保护范围时该轴无输出。
+
+
 使能和速度是分开发送的，节点不会因为使能为 `false` 就停止发布速度。下游控制器需要处理使能信号。`STOP` 在这里作为普通按键发布，不直接负责停车。
 
 断流检测默认开启，每 `100 ms` 检查一次，超时时间默认 `1 s`。超时后会发一次底盘、机械臂的 `false` 和一条零速度，并清零内部速度记录；恢复收到有效输入后，下一次断流才会再次触发。
@@ -213,3 +218,15 @@ ros2 topic echo /remote_controller/button/KEYR
 ```
 
 如果有输入却没有预期速度，先用上面的服务确认当前控制源；键鼠模式下还要检查是否被 `KEYB` 暂停。有速度但设备不动时，再查看使能话题和下游控制器的订阅配置。自定义了话题或节点名时，排查命令里的路径也要对应修改。
+
+## RM27 底盘偏航跟随（默认关闭）
+
+RM27 的 `yaw_follow.enabled=true` 开放中档按键功能。进入 cut=1 时底盘默认失能，摇杆回中、双轴稳姿且两路反馈有效后按 KEYL 开启，再按关闭。退出中档或反馈失效后必须重新按键。单轴轻微越界不取消跟随，Yaw 触限时沿用正常跟随控制。跟随接管旋转，保留遥控器或键盘平移，外部速度仍隔离。中档 STOP 只交换两轴 imu 与 standby 的内外环增益，不触发夹爪。长按只触发一次。限幅共用，重启回到 A 组。其他档位保留原按键功能。
+
+Foxglove 使用 rm27-gimbal-follow.json。/remote_controller/follow_plot 的 0–5 依次为请求、使能、偏角、目标角速度、实测角速度和指令角速度。/gimbal_controller/plot 的 26 为 PID 组别（0=A、1=B）。可在线调节 position_kp、position_kd、speed_kp、deadband、max_rate、max_accel。
+
+`center` 是车头对正时的 Yaw 关节角（rad），当前设置为 -0.14744，`direction=-1`。使用机械行程内的连续偏差，避免跨过止挡。位置 PD 环使用方向映射后的编码器相对角速度（20 ms 低通）给出目标角速度，叠加目标转速与 /mcknum_controller/odometry 轮速里程计角速度的比例反馈。平移与旋转分别限速和限加速度。RM27 中档启用 `yaw_follow.independent_rate_limit`，跟随角速度由 `yaw_follow.max_rate` 独立限制（0.01–4 rad/s）。手动及外部控制仍使用 `max_z`，设为零时跟随也失能。实车需另行验证轮滑误差和反馈方向。
+
+依赖 /gimbal_controller/diagnostics 的稳姿状态和 Yaw 位置（保持 debug_mode 开启）。跟随图索引 6、7 为 D 项和滤波后的相对角速度。里程计或云台消息超过 yaw_follow.timeout（默认 0.15 s，在线范围 0.06–0.20 s）未更新、稳姿退出、遥控断流时关闭跟随并清零速度。开关和标定参数在启动时读取。
+
+单独构建 RMManager 时，先构建并加载 RMController 的 rm_diagnostics 接口包和 ROS 2 nav_msgs。
